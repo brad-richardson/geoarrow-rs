@@ -941,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "geoarrow-array"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -955,7 +955,7 @@ dependencies = [
 
 [[package]]
 name = "geoarrow-cast"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "arrow-schema",
  "geo-traits",
@@ -966,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "geoarrow-schema"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "arrow-schema",
  "geo-traits",
@@ -994,6 +994,7 @@ dependencies = [
  "geoarrow-schema",
  "geodesy",
  "geoparquet",
+ "indexmap 2.7.1",
  "object-store-wasm",
  "object_store",
  "parquet",
@@ -1042,7 +1043,7 @@ dependencies = [
 
 [[package]]
 name = "geoparquet"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "arrow-arith",
  "arrow-array",

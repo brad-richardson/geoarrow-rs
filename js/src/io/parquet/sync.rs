@@ -1,11 +1,11 @@
-use arrow_array::{RecordBatchIterator, RecordBatchReader};
+use arrow_array::RecordBatchReader;
 use arrow_wasm::Table;
-// use parquet_wasm::utils::assert_parquet_file_not_empty;
 use bytes::Bytes;
-use geoparquet::{
-    GeoParquetReaderOptions, GeoParquetRecordBatchReaderBuilder,
-    write_geoparquet as _write_geoparquet,
-};
+use geoarrow_schema::CoordType;
+use geoparquet::reader::{GeoParquetReaderBuilder, GeoParquetRecordBatchReader};
+use geoparquet::writer::GeoParquetRecordBatchEncoder;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::ArrowWriter;
 use wasm_bindgen::prelude::*;
 
 use crate::error::WasmResult;
@@ -29,16 +29,17 @@ use crate::error::WasmResult;
 /// @returns Uint8Array containing Arrow data in [IPC Stream format](https://arrow.apache.org/docs/format/Columnar.html#ipc-streaming-format). To parse this into an Arrow table, pass to `tableFromIPC` in the Arrow JS bindings.
 #[wasm_bindgen(js_name = readGeoParquet)]
 pub fn read_geoparquet(file: Vec<u8>) -> WasmResult<Table> {
-    // assert_parquet_file_not_empty(parquet_file)?;
-    let geo_options = GeoParquetReaderOptions::default().with_batch_size(65536);
-    let reader = GeoParquetRecordBatchReaderBuilder::try_new_with_options(
-        Bytes::from(file),
-        Default::default(),
-        geo_options,
-    )?
-    .build()?;
-    let schema = reader.schema();
-    let batches = reader.collect::<Result<Vec<_>, _>>()?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(file))?;
+    let geo_meta = builder
+        .geoparquet_metadata()
+        .ok_or_else(|| geoarrow_schema::error::GeoArrowError::GeoParquet(
+            "No GeoParquet metadata found in file".to_string(),
+        ))??;
+    let target_schema = builder.geoarrow_schema(&geo_meta, true, CoordType::Interleaved)?;
+    let reader = builder.with_batch_size(65536).build()?;
+    let geo_reader = GeoParquetRecordBatchReader::try_new(reader, target_schema)?;
+    let schema = geo_reader.schema();
+    let batches = geo_reader.collect::<Result<Vec<_>, _>>()?;
     Ok(Table::new(schema, batches))
 }
 
@@ -48,11 +49,15 @@ pub fn read_geoparquet(file: Vec<u8>) -> WasmResult<Table> {
 #[wasm_bindgen(js_name = writeGeoParquet)]
 pub fn write_geoparquet(table: Table) -> WasmResult<Vec<u8>> {
     let (schema, batches) = table.into_inner();
-    let record_batch_reader = Box::new(RecordBatchIterator::new(
-        batches.into_iter().map(Ok),
-        schema,
-    ));
+    let mut encoder = GeoParquetRecordBatchEncoder::try_new(&schema, &Default::default())?;
     let mut output_file: Vec<u8> = vec![];
-    _write_geoparquet(record_batch_reader, &mut output_file, &Default::default())?;
+    let mut writer = ArrowWriter::try_new(&mut output_file, encoder.target_schema(), None)?;
+    for batch in &batches {
+        let encoded = encoder.encode_record_batch(batch)?;
+        writer.write(&encoded)?;
+    }
+    let kv = encoder.into_keyvalue()?;
+    writer.append_key_value_metadata(kv);
+    writer.close()?;
     Ok(output_file)
 }
