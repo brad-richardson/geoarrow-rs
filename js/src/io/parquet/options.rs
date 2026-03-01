@@ -1,6 +1,8 @@
 use geo::coord;
 use serde::{Deserialize, Serialize};
 
+use crate::error::GeoArrowWasmError;
+
 #[derive(Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct JsParquetReaderOptions {
@@ -17,17 +19,21 @@ pub struct JsParquetReaderOptions {
 }
 
 impl JsParquetReaderOptions {
-    pub fn bbox_rect(&self) -> Option<geo::Rect> {
-        self.bbox.as_ref().map(|item| {
-            assert!(
-                item.len() >= 4,
-                "bbox must have at least 4 elements [minx, miny, maxx, maxy], got {}",
-                item.len()
-            );
-            geo::Rect::new(
-                coord! {x: item[0], y: item[1]},
-                coord! {x: item[2], y: item[3]},
-            )
-        })
+    pub fn bbox_rect(&self) -> Result<Option<geo::Rect>, GeoArrowWasmError> {
+        match &self.bbox {
+            None => Ok(None),
+            Some(item) => {
+                if item.len() < 4 {
+                    return Err(GeoArrowWasmError::InternalError(format!(
+                        "bbox must have at least 4 elements [minx, miny, maxx, maxy], got {}",
+                        item.len()
+                    )));
+                }
+                Ok(Some(geo::Rect::new(
+                    coord! {x: item[0], y: item[1]},
+                    coord! {x: item[2], y: item[3]},
+                )))
+            }
+        }
     }
 }

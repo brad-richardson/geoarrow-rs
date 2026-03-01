@@ -124,7 +124,7 @@ impl ParquetFile {
         if let Some(offset) = options.offset {
             builder = builder.with_offset(offset);
         }
-        if let Some(bbox) = options.bbox_rect() {
+        if let Some(bbox) = options.bbox_rect()? {
             builder = builder.with_intersecting_row_groups(bbox, &geo_meta, None)?;
             builder = builder.with_intersecting_row_filter(bbox, &geo_meta, None)?;
         }
@@ -162,7 +162,7 @@ impl ParquetFile {
         if let Some(offset) = options.offset {
             builder = builder.with_offset(offset);
         }
-        if let Some(bbox) = options.bbox_rect() {
+        if let Some(bbox) = options.bbox_rect()? {
             builder = builder.with_intersecting_row_groups(bbox, &geo_meta, None)?;
             builder = builder.with_intersecting_row_filter(bbox, &geo_meta, None)?;
         }
@@ -244,7 +244,7 @@ impl ParquetDataset {
             .meta
             .geoarrow_schema(true, CoordType::Interleaved)?;
         let geo_meta = self.meta.geo_metadata().clone();
-        let bbox = options.bbox_rect();
+        let bbox = options.bbox_rect()?;
 
         // Build all streams synchronously, then collect concurrently
         let mut streams = Vec::new();
