@@ -10,6 +10,9 @@ pub enum GeoArrowWasmError {
     #[error(transparent)]
     ArrowWasmError(Box<ArrowWasmError>),
 
+    #[error(transparent)]
+    GeoArrowError(#[from] geoarrow_schema::error::GeoArrowError),
+
     #[cfg(feature = "io_object_store")]
     #[error(transparent)]
     ObjectStoreError(#[from] object_store::Error),

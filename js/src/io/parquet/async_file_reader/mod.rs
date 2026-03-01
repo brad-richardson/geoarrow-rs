@@ -40,16 +40,14 @@ trait SharedIO<T: AsyncFileReader + Unpin + Clone + 'static> {
         batch_size: &usize,
         projection_mask: &Option<ProjectionMask>,
     ) -> ParquetRecordBatchStreamBuilder<T> {
-        let builder =
-            ParquetRecordBatchStreamBuilder::new_with_metadata(reader.clone(), meta.clone())
-                .with_batch_size(*batch_size)
-                .with_projection(
-                    projection_mask
-                        .as_ref()
-                        .unwrap_or(&ProjectionMask::all())
-                        .clone(),
-                );
-        builder
+        ParquetRecordBatchStreamBuilder::new_with_metadata(reader.clone(), meta.clone())
+            .with_batch_size(*batch_size)
+            .with_projection(
+                projection_mask
+                    .as_ref()
+                    .unwrap_or(&ProjectionMask::all())
+                    .clone(),
+            )
     }
 
     async fn inner_read_row_group(
@@ -65,8 +63,11 @@ trait SharedIO<T: AsyncFileReader + Unpin + Clone + 'static> {
         let stream = builder
             .with_row_groups(vec![i])
             .build()
-            .map_err(|err| geoarrow_array::error::GeoArrowError::External(Box::new(err)))?;
-        let results = stream.try_collect::<Vec<_>>().await.unwrap();
+            .map_err(|err| geoarrow_schema::error::GeoArrowError::External(Box::new(err)))?;
+        let results: Vec<arrow_array::RecordBatch> = stream
+            .try_collect()
+            .await
+            .map_err(|err| geoarrow_schema::error::GeoArrowError::External(Box::new(err)))?;
 
         // NOTE: This is not only one batch by default due to arrow-rs's default rechunking.
         // assert_eq!(results.len(), 1, "Expected one record batch");
@@ -258,7 +259,7 @@ impl AsyncFileReader for HTTPFileReader {
     ) -> BoxFuture<'a, parquet::errors::Result<Arc<ParquetMetaData>>> {
         async move {
             let metadata = ParquetMetaDataReader::new()
-                .with_page_indexes(true)
+                .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional)
                 .load_via_suffix_and_finish(self)
                 .await?;
             Ok(Arc::new(metadata))

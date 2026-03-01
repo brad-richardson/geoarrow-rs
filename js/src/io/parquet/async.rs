@@ -2,21 +2,30 @@ use crate::error::{GeoArrowWasmError, WasmResult};
 use crate::io::parquet::options::JsParquetReaderOptions;
 use arrow_wasm::{RecordBatch, Table};
 use futures::stream::StreamExt;
+use futures::TryStreamExt;
 use geo_traits::CoordTrait;
 use geoarrow_schema::CoordType;
-use geoparquet::metadata::GeoParquetBboxCovering;
-use geoparquet::{
-    GeoParquetDatasetMetadata, GeoParquetReaderMetadata, GeoParquetReaderOptions,
-    GeoParquetRecordBatchStream, GeoParquetRecordBatchStreamBuilder,
+use geoparquet::reader::{
+    GeoParquetDatasetMetadata, GeoParquetReaderBuilder, GeoParquetReaderMetadata,
+    GeoParquetRecordBatchStream,
 };
+use indexmap::IndexMap;
 use object_store::ObjectStore;
 use object_store_wasm::http::HttpStore;
 use parquet::arrow::arrow_reader::ArrowReaderMetadata;
-use parquet::arrow::async_reader::ParquetObjectReader;
-use std::collections::HashMap;
+use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
 use std::sync::Arc;
 use url::Url;
 use wasm_bindgen::prelude::*;
+
+/// Parse options from JsValue, defaulting only on null/undefined.
+fn parse_options(options: JsValue) -> WasmResult<JsParquetReaderOptions> {
+    if options.is_undefined() || options.is_null() {
+        Ok(JsParquetReaderOptions::default())
+    } else {
+        Ok(serde_wasm_bindgen::from_value(options)?)
+    }
+}
 
 #[wasm_bindgen]
 pub struct ParquetFile {
@@ -35,7 +44,7 @@ impl ParquetFile {
         let path = object_store::path::Path::parse(parsed_url.path())?;
         let mut reader = ParquetObjectReader::new(store.clone(), path.clone());
         let arrow_meta = ArrowReaderMetadata::load_async(&mut reader, Default::default()).await?;
-        let geoparquet_meta = GeoParquetReaderMetadata::new(arrow_meta);
+        let geoparquet_meta = GeoParquetReaderMetadata::from_arrow_meta(arrow_meta)?;
         Ok(Self {
             path,
             geoparquet_meta,
@@ -62,12 +71,11 @@ impl ParquetFile {
     pub fn row_group_bounds(
         &self,
         row_group_idx: usize,
-        bbox_paths: JsValue,
+        column_name: Option<String>,
     ) -> WasmResult<Option<Vec<f64>>> {
-        let paths: Option<GeoParquetBboxCovering> = serde_wasm_bindgen::from_value(bbox_paths)?;
         if let Some(bounds) = self
             .geoparquet_meta
-            .row_group_bounds(row_group_idx, paths.as_ref())?
+            .row_group_bounds(row_group_idx, column_name.as_deref())?
         {
             Ok(Some(vec![
                 bounds.min().x(),
@@ -79,17 +87,6 @@ impl ParquetFile {
             Ok(None)
         }
     }
-
-    // /// Get the bounds of all row groups.
-    // ///
-    // /// As of GeoParquet 1.1 you won't need to pass in these column names, as they'll be specified
-    // /// in the metadata.
-    // #[wasm_bindgen(js_name = rowGroupsBounds)]
-    // pub fn row_groups_bounds(&self, bbox_paths: JsValue) -> WasmResult<RectData> {
-    //     let paths: Option<GeoParquetBboxCovering> = serde_wasm_bindgen::from_value(bbox_paths)?;
-    //     let bounds = self.geoparquet_meta.row_groups_bounds(paths.as_ref())?;
-    //     Ok(bounds.into())
-    // }
 
     /// Access the bounding box of the given column for the entire file
     ///
@@ -106,33 +103,74 @@ impl ParquetFile {
 
     #[wasm_bindgen]
     pub async fn read(&self, options: JsValue) -> WasmResult<Table> {
+        let options = parse_options(options)?;
         let reader = ParquetObjectReader::new(self.store.clone(), self.path.clone());
-        let options: Option<JsParquetReaderOptions> = serde_wasm_bindgen::from_value(options)?;
-        let stream = GeoParquetRecordBatchStreamBuilder::new_with_metadata_and_options(
+
+        let geo_meta = self.geoparquet_meta.geo_metadata().clone();
+        let target_schema =
+            self.geoparquet_meta
+                .geoarrow_schema(true, CoordType::Interleaved)?;
+
+        let mut builder = ParquetRecordBatchStreamBuilder::new_with_metadata(
             reader,
-            self.geoparquet_meta.clone(),
-            options.unwrap_or_default().into(),
-        )
-        .build()?;
-        let (batches, schema) = stream.read_table().await?;
+            self.geoparquet_meta.arrow_metadata().clone(),
+        );
+        if let Some(batch_size) = options.batch_size {
+            builder = builder.with_batch_size(batch_size);
+        }
+        if let Some(limit) = options.limit {
+            builder = builder.with_limit(limit);
+        }
+        if let Some(offset) = options.offset {
+            builder = builder.with_offset(offset);
+        }
+        if let Some(bbox) = options.bbox_rect() {
+            builder = builder.with_intersecting_row_groups(bbox, &geo_meta, None)?;
+            builder = builder.with_intersecting_row_filter(bbox, &geo_meta, None)?;
+        }
+
+        let stream = builder.build()?;
+        let geo_stream = GeoParquetRecordBatchStream::try_new(stream, target_schema)?;
+        let schema = geo_stream.schema();
+        let batches: Vec<_> = geo_stream.try_collect().await?;
         Ok(Table::new(schema, batches))
     }
+
     #[wasm_bindgen]
     pub async fn read_stream(
         &self,
         options: JsValue,
     ) -> WasmResult<wasm_streams::readable::sys::ReadableStream> {
+        let options = parse_options(options)?;
         let reader = ParquetObjectReader::new(self.store.clone(), self.path.clone());
-        let options: Option<JsParquetReaderOptions> = serde_wasm_bindgen::from_value(options)?;
-        let stream = GeoParquetRecordBatchStreamBuilder::new_with_metadata_and_options(
-            reader,
-            self.geoparquet_meta.clone(),
-            options.unwrap_or_default().into(),
-        )
-        .build()?;
 
-        let out_stream = stream
-            .read_stream()
+        let geo_meta = self.geoparquet_meta.geo_metadata().clone();
+        let target_schema =
+            self.geoparquet_meta
+                .geoarrow_schema(true, CoordType::Interleaved)?;
+
+        let mut builder = ParquetRecordBatchStreamBuilder::new_with_metadata(
+            reader,
+            self.geoparquet_meta.arrow_metadata().clone(),
+        );
+        if let Some(batch_size) = options.batch_size {
+            builder = builder.with_batch_size(batch_size);
+        }
+        if let Some(limit) = options.limit {
+            builder = builder.with_limit(limit);
+        }
+        if let Some(offset) = options.offset {
+            builder = builder.with_offset(offset);
+        }
+        if let Some(bbox) = options.bbox_rect() {
+            builder = builder.with_intersecting_row_groups(bbox, &geo_meta, None)?;
+            builder = builder.with_intersecting_row_filter(bbox, &geo_meta, None)?;
+        }
+
+        let stream = builder.build()?;
+        let geo_stream = GeoParquetRecordBatchStream::try_new(stream, target_schema)?;
+
+        let out_stream = geo_stream
             .map(|maybe_batch| {
                 let batch = maybe_batch.map_err(JsError::from)?;
                 Ok(RecordBatch::new(batch).into())
@@ -152,7 +190,7 @@ pub struct ParquetDataset {
 async fn fetch_arrow_metadata_objects(
     paths: Vec<String>,
     store: Arc<dyn ObjectStore>,
-) -> Result<HashMap<String, ArrowReaderMetadata>, GeoArrowWasmError> {
+) -> Result<IndexMap<String, ArrowReaderMetadata>, GeoArrowWasmError> {
     let paths: Vec<object_store::path::Path> = paths.into_iter().map(|path| path.into()).collect();
     let mut readers = paths
         .iter()
@@ -166,31 +204,12 @@ async fn fetch_arrow_metadata_objects(
         .into_iter()
         .collect::<Result<Vec<_>, parquet::errors::ParquetError>>()?;
 
-    let mut hashmap: HashMap<String, ArrowReaderMetadata> = HashMap::new();
+    let mut map: IndexMap<String, ArrowReaderMetadata> = IndexMap::new();
     for (path, arrow_meta) in paths.iter().zip(parquet_metas) {
-        hashmap.insert(path.to_string(), arrow_meta);
+        map.insert(path.to_string(), arrow_meta);
     }
 
-    Ok(hashmap)
-}
-
-impl ParquetDataset {
-    fn to_readers(
-        &self,
-        geo_options: GeoParquetReaderOptions,
-    ) -> Result<
-        Vec<GeoParquetRecordBatchStream<ParquetObjectReader>>,
-        geoarrow_array::error::GeoArrowError,
-    > {
-        self.meta
-            .to_stream_builders(
-                |path| ParquetObjectReader::new(self.store.clone(), path.into()),
-                geo_options,
-            )
-            .into_iter()
-            .map(|builder| builder.build())
-            .collect()
-    }
+    Ok(map)
 }
 
 #[wasm_bindgen]
@@ -220,44 +239,57 @@ impl ParquetDataset {
 
     #[wasm_bindgen]
     pub async fn read(&self, options: JsValue) -> WasmResult<Table> {
-        let options: Option<JsParquetReaderOptions> = serde_wasm_bindgen::from_value(options)?;
-        let readers = self.to_readers(options.unwrap_or_default().into())?;
-        let output_schema = self
+        let options = parse_options(options)?;
+        let target_schema = self
             .meta
-            .resolved_schema(CoordType::default_interleaved())?;
+            .geoarrow_schema(true, CoordType::Interleaved)?;
+        let geo_meta = self.meta.geo_metadata().clone();
+        let bbox = options.bbox_rect();
 
-        let request_futures = readers.into_iter().map(|reader| reader.read_table());
-        let tables = futures::future::join_all(request_futures)
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>, geoarrow_array::error::GeoArrowError>>()?;
+        // Build all streams synchronously, then collect concurrently
+        let mut streams = Vec::new();
+        for (path, arrow_meta) in self.meta.files() {
+            let reader =
+                ParquetObjectReader::new(self.store.clone(), path.as_str().into());
+            let mut builder =
+                ParquetRecordBatchStreamBuilder::new_with_metadata(reader, arrow_meta.clone());
+
+            if let Some(batch_size) = options.batch_size {
+                builder = builder.with_batch_size(batch_size);
+            }
+            if let Some(limit) = options.limit {
+                builder = builder.with_limit(limit);
+            }
+            if let Some(offset) = options.offset {
+                builder = builder.with_offset(offset);
+            }
+            if let Some(bbox) = bbox {
+                builder =
+                    builder.with_intersecting_row_groups(bbox, &geo_meta, None)?;
+                builder =
+                    builder.with_intersecting_row_filter(bbox, &geo_meta, None)?;
+            }
+
+            let stream = builder.build()?;
+            let geo_stream =
+                GeoParquetRecordBatchStream::try_new(stream, target_schema.clone())?;
+            streams.push(geo_stream);
+        }
+
+        // Collect all streams concurrently
+        let collect_futures = streams.into_iter().map(|stream| async move {
+            stream
+                .try_collect::<Vec<_>>()
+                .await
+                .map_err(geoarrow_schema::error::GeoArrowError::from)
+        });
+        let results = futures::future::join_all(collect_futures).await;
 
         let mut all_batches = vec![];
-        tables.into_iter().for_each(|(batches, _schema)| {
-            all_batches.extend(batches);
-        });
-        let table = geoarrow::table::Table::try_new(all_batches, output_schema)?;
-        let (batches, schema) = table.into_inner();
-        Ok(Table::new(schema, batches))
-    }
+        for result in results {
+            all_batches.extend(result?);
+        }
 
-    // TODO: reimplement this. Now that we have a vec of readers under the hood, we need to combine
-    // multiple streams into one.
-    //
-    // #[wasm_bindgen]
-    // pub fn read_stream(
-    //     &self,
-    //     options: JsValue,
-    // ) -> WasmResult<wasm_streams::readable::sys::ReadableStream> {
-    //     let options: Option<JsParquetReaderOptions> = serde_wasm_bindgen::from_value(options)?;
-    //     let stream = self.inner.read_stream(options.unwrap_or_default().into())?;
-    //     let out_stream = stream
-    //         .map(|maybe_batch| {
-    //             let batch = maybe_batch.map_err(JsError::from)?;
-    //             let (schema, batches) = batch.into_inner();
-    //             Ok(Table::new(schema, batches).into())
-    //         })
-    //         .boxed_local();
-    //     Ok(wasm_streams::ReadableStream::from_stream(out_stream).into_raw())
-    // }
+        Ok(Table::new(target_schema, all_batches))
+    }
 }

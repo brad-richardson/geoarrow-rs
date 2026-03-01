@@ -1,29 +1,5 @@
 use geo::coord;
-use geoarrow_schema::CoordType;
-use geoparquet::GeoParquetReaderOptions;
 use serde::{Deserialize, Serialize};
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JsGeoParquetBboxPaths {
-    pub xmin: Vec<String>,
-    pub ymin: Vec<String>,
-    pub xmax: Vec<String>,
-    pub ymax: Vec<String>,
-}
-
-impl From<JsGeoParquetBboxPaths> for geoparquet::metadata::GeoParquetBboxCovering {
-    fn from(value: JsGeoParquetBboxPaths) -> Self {
-        Self {
-            xmin: value.xmin,
-            ymin: value.ymin,
-            zmin: None,
-            xmax: value.xmax,
-            ymax: value.ymax,
-            zmax: None,
-        }
-    }
-}
 
 #[derive(Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -38,37 +14,20 @@ pub struct JsParquetReaderOptions {
     pub offset: Option<usize>,
 
     pub bbox: Option<Vec<f64>>,
-
-    pub bbox_paths: Option<JsGeoParquetBboxPaths>,
 }
 
-impl From<JsParquetReaderOptions> for geoparquet::GeoParquetReaderOptions {
-    fn from(value: JsParquetReaderOptions) -> Self {
-        let bbox = value.bbox.map(|item| {
+impl JsParquetReaderOptions {
+    pub fn bbox_rect(&self) -> Option<geo::Rect> {
+        self.bbox.as_ref().map(|item| {
+            assert!(
+                item.len() >= 4,
+                "bbox must have at least 4 elements [minx, miny, maxx, maxy], got {}",
+                item.len()
+            );
             geo::Rect::new(
                 coord! {x: item[0], y: item[1]},
                 coord! {x: item[2], y: item[3]},
             )
-        });
-
-        let mut options = GeoParquetReaderOptions::default();
-
-        if let Some(batch_size) = value.batch_size {
-            options = options.with_batch_size(batch_size);
-        }
-        if let Some(limit) = value.limit {
-            options = options.with_limit(limit);
-        }
-        if let Some(offset) = value.offset {
-            options = options.with_offset(offset);
-        }
-        match (bbox, value.bbox_paths) {
-            (Some(bbox), bbox_paths) => {
-                options = options.with_bbox(bbox, bbox_paths.map(|x| x.into()));
-            }
-            _ => panic!("Need to pass bbox paths currently with bbox"),
-        }
-
-        options.with_coord_type(CoordType::Interleaved)
+        })
     }
 }
